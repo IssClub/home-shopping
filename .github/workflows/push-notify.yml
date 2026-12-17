@@ -1,0 +1,23 @@
+name: push-notify
+on:
+  schedule:
+    - cron: '*/15 * * * *'    # every 15 minutes: notify if products were added to the list
+  workflow_dispatch:
+concurrency:
+  group: push-notify
+  cancel-in-progress: false
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: '3.12' }
+      - run: pip install pywebpush
+      - name: Check and notify
+        working-directory: sync
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: python notify.py

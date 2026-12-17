@@ -107,12 +107,13 @@ const saveStores=list=>write('config/stores',{list});
 /* ---------- data helpers ---------- */
 const items=()=>Object.values(S.items);
 const unit=(pr,sid)=>{const x=pr&&pr.p&&pr.p[sid]; if(!x) return null; const sale=+x.sale||0,reg=+x.price||0; const v=sale>0?sale:reg; if(!(v>0)) return null; return {v,promo:sale>0&&(!reg||sale<reg),note:x.note||'',reg,pname:x.pname||'',src:x.src||''}};
-const itemDoc=(it,patch)=>({name:it.name,cat:it.cat,qty:it.qty||1,done:!!it.done,ts:it.ts||Date.now(),...(it.bc?{bc:it.bc,bn:it.bn||''}:{}),...(it.by?{by:it.by}:{}),...patch});
+const DEV=(()=>{let d=ls.get('devId'); if(!d){d=Math.random().toString(36).slice(2,10)+Date.now().toString(36); ls.set('devId',d)} return d})();   // מזהה המכשיר הזה, כדי לא להתריע לו על מה שהוסיף בעצמו
+const itemDoc=(it,patch)=>({name:it.name,cat:it.cat,qty:it.qty||1,done:!!it.done,ts:it.ts||Date.now(),...(it.bc?{bc:it.bc,bn:it.bn||''}:{}),...(it.by?{by:it.by}:{}),...(it.at?{at:it.at,av:it.av||''}:{}),...patch});
 function addItem(name,qty,cat){
   let id=idOf(name),ex=S.items[id];
   const al=ALIAS[stem(name)]; if(!ex&&al&&S.items[al.id]){id=al.id;ex=S.items[id];}   // שם שכבר מוזג בעבר
-  if(ex) return write('items/'+id,itemDoc(ex,{qty:(ex.qty||1)+qty,done:false}));
-  return write('items/'+id,{name:norm(name),cat:cat||guess(name),qty,done:false,ts:Date.now()});
+  if(ex) return write('items/'+id,itemDoc(ex,{qty:(ex.qty||1)+qty,done:false,at:Date.now(),av:DEV}));
+  return write('items/'+id,{name:norm(name),cat:cat||guess(name),qty,done:false,ts:Date.now(),at:Date.now(),av:DEV});
 }
 
 /* ---------- תמונות מוצר לפי ברקוד (Open Food Facts), נטענות בדפדפן ונשמרות במכשיר ---------- */
@@ -161,6 +162,59 @@ new MutationObserver(()=>{ if(!hyTimer) hyTimer=requestAnimationFrame(()=>{hyTim
   .observe(document.body,{childList:true,subtree:true});
 const thumb=(code,cls)=>code?`<img class="th ${cls||''}" data-bc="${esc(code)}" alt="" decoding="async" referrerpolicy="no-referrer"`:'';
 
+/* ---------- התראות פוש בנייד ---------- */
+const pushClient=()=>(DB&&DB.client)||window.__pushClient||null;     // window.__pushClient: לבדיקות בלבד
+const isIOS=/iphone|ipad|ipod/i.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+const isStandalone=()=>window.matchMedia&&matchMedia('(display-mode: standalone)').matches||navigator.standalone===true;
+const pushSupported=()=>'serviceWorker' in navigator&&'PushManager' in window&&'Notification' in window;
+const u8FromB64u=b=>{const p='='.repeat((4-b.length%4)%4),r=(b+p).replace(/-/g,'+').replace(/_/g,'/'),x=atob(r);return Uint8Array.from(x,c=>c.charCodeAt(0))};
+S.push={on:false,busy:false};
+async function pushRefresh(){
+  try{ const reg=await navigator.serviceWorker.ready; const sub=await reg.pushManager.getSubscription(); S.push.on=!!sub&&Notification.permission==='granted'; }catch(e){ S.push.on=false }
+  renderPush();
+}
+function renderPush(){
+  const el=$('#pushpanel'); if(!el) return;
+  let body;
+  if(!pushClient()) body='<span class="note">ההתראות זמינות באפליקציה המחוברת.</span>';
+  else if(!pushSupported()||(isIOS&&!isStandalone())) body='<span class="note">'+(isIOS?'באייפון צריך להתקין את האפליקציה למסך הבית (שיתוף, ואז הוסף למסך הבית) ולפתוח אותה משם, ואז אפשר להפעיל התראות.':'הדפדפן הזה לא תומך בהתראות.')+'</span>';
+  else if(Notification.permission==='denied') body='<span class="note">ההתראות חסומות למכשיר הזה. אפשר לאפשר אותן בהגדרות המכשיר, תחת התראות של האפליקציה.</span>';
+  else if(S.push.on) body=`<span class="note"><span class="tag">פעיל</span> המכשיר הזה יקבל התראה כשנוספים מוצרים (בדיקה כל 15 דקות). לא תקבלו התראה על מה שהוספתם בעצמכם.</span><div class="acts"><button class="btn ghost" data-act="pushtest">שלח התראת בדיקה</button><button class="btn danger" data-act="pushoff" ${S.push.busy?'disabled':''}>כבה התראות</button></div>`;
+  else body=`<span class="note">קבלו התראה כשמישהו או הסוכן מוסיף מוצרים לסל. הבדיקה רצה כל 15 דקות, ושולחת הודעה אחת בלבד על כל התוספות.</span><div class="acts"><button class="btn" data-act="pushon" ${S.push.busy?'disabled':''}>הפעל התראות</button></div>`;
+  el.innerHTML='<h2>התראות</h2>'+body;
+}
+async function pushEnable(){
+  const sb=pushClient(); if(!sb||S.push.busy) return; S.push.busy=true; renderPush();
+  try{
+    const perm=await Notification.requestPermission();                      // חייב לקרות ישר מתוך הלחיצה
+    if(perm!=='granted'){ toast('לא אושרו התראות'); return; }
+    const reg=await navigator.serviceWorker.ready;
+    const {data:key,error}=await sb.rpc('push_public_key');
+    if(error||!key){ toast('מפתח ההתראות עוד לא נוצר. הריצו פעם אחת את push-notify ב-GitHub'); return; }
+    let sub=await reg.pushManager.getSubscription();
+    if(sub){ try{ await sub.unsubscribe() }catch(_){} }                       // מפתח חדש מחייב מנוי חדש
+    sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:u8FromB64u(key)});
+    const j=sub.toJSON();
+    const r=await sb.from('push_subs').upsert({endpoint:j.endpoint,sub:j,device:DEV,ua:navigator.userAgent.slice(0,200)});
+    if(r&&r.error) throw r.error;
+    S.push.on=true; toast('ההתראות הופעלו');
+  }catch(e){ console.error('push enable',e); toast('הפעלת ההתראות נכשלה'); }
+  finally{ S.push.busy=false; renderPush(); }
+}
+async function pushDisable(){
+  const sb=pushClient(); if(!sb) return; S.push.busy=true; renderPush();
+  try{
+    const reg=await navigator.serviceWorker.ready, sub=await reg.pushManager.getSubscription();
+    if(sub){ await sb.from('push_subs').delete().eq('endpoint',sub.endpoint); await sub.unsubscribe(); }
+    S.push.on=false; toast('ההתראות כובו');
+  }catch(e){ toast('הכיבוי נכשל') }
+  finally{ S.push.busy=false; renderPush(); }
+}
+async function pushTest(){
+  try{ const reg=await navigator.serviceWorker.ready; await reg.showNotification('קניות הבית',{body:'ככה ייראו ההתראות על מוצרים חדשים',icon:'icons/icon-192.png',tag:'shop-test',dir:'rtl',lang:'he',data:{url:'./#list'}}); }
+  catch(e){ toast('לא הצלחתי להציג התראה') }
+}
+
 /* ---------- קטלוג מוצרים: בחירת מוצר מדויק לפי ברקוד ---------- */
 const catSearchFn=()=>(DB&&DB.searchCatalog)||window.__catalogSearch||null;   // window.__catalogSearch: לבדיקות בלבד
 const cleanName=n=>norm(String(n||'').replace(/^\*?מבצע\*?\s*/,'').replace(/\s+/g,' '));
@@ -177,8 +231,8 @@ function bindProduct(id,row){
 }
 function addCatalogItem(row,qty,cat){
   const name=cleanName(row.name),id=idOf(name),ex=S.items[id];
-  if(ex){ write('items/'+id,itemDoc(ex,{qty:Math.min(99,(ex.qty||1)+qty),done:false,bc:row.code,bn:name})); }
-  else write('items/'+id,{name,cat:cat||guess(name),qty,done:false,ts:Date.now(),bc:row.code,bn:name});
+  if(ex){ write('items/'+id,itemDoc(ex,{qty:Math.min(99,(ex.qty||1)+qty),done:false,bc:row.code,bn:name,at:Date.now(),av:DEV})); }
+  else write('items/'+id,{name,cat:cat||guess(name),qty,done:false,ts:Date.now(),at:Date.now(),av:DEV,bc:row.code,bn:name});
   write('prices/'+id,{name,p:pricesFromRow(row,(S.prices[id]&&S.prices[id].p)||{}),ex:false});
 }
 const storeLabel=sid=>{const x=S.stores.find(t=>t.id===sid);return x?x.name:sid};
@@ -454,6 +508,7 @@ function table(list){
 function viewMore(){
   return `<div style="max-width:640px">
   <section class="panel" style="margin-top:0"><h2>גרסת האפליקציה</h2><span class="note">אם משהו שהתעדכן לא מופיע אצלכם, לחצו כדי לטעון גרסה חדשה.</span><span class="note" id="appver"></span><span class="note">תמונות מוצרים: Open Food Facts (רישיון CC BY-SA), לפי ברקוד. אם אין תמונה, לא מוצגת.</span><div class="acts"><button class="btn ghost" data-act="hardreload">טען גרסה חדשה</button></div></section>
+  <section class="panel" id="pushpanel"></section>
   <section class="panel"><h2>עדכון מחירים</h2><span class="note">המחירים והמבצעים נמשכים מדי לילה מקבצי שקיפות המחירים של הרשתות, לסניפים שהגדרתם. ${S.sync&&S.sync.lastRun?'עודכן '+ago(S.sync.lastRun)+'.':''} ${S.sync&&S.sync.status&&S.sync.status!=='ok'?'<br>הודעה אחרונה: '+esc(S.sync.status):''}</span>
    <div class="acts"><button class="btn" data-act="refresh" ${DB?'':'disabled'}>רענן עכשיו</button></div></section>
   <section class="panel"><h2>ייבוא מווטסאפ</h2><span class="note">הדביקו את הרשימה מהקבוצה, או העלו קובץ ייצוא של השיחה. המערכת מסננת הודעות מערכת, מזהה כמויות ומסווגת לקטגוריות.</span><div class="acts"><button class="btn" data-act="import">פתח ייבוא</button></div></section>
@@ -475,7 +530,8 @@ function render(){
   updateChrome();
   const v=$('#view'); const f={list:viewList,shop:viewShop,compare:viewCompare,more:viewMore}[S.tab]||viewList;
   const keep=document.activeElement&&document.activeElement.id==='newstore'?$('#newstore').value:null;
-  v.innerHTML=f(); if(S.tab==='more'&&window.caches){caches.keys().then(k=>{const e=$('#appver');if(e)e.textContent='גרסה: '+(k.sort().pop()||'—')}).catch(()=>{})}
+  v.innerHTML=f(); if(S.tab==='more'){renderPush(); if(pushSupported()&&pushClient()) pushRefresh();}
+  if(S.tab==='more'&&window.caches){caches.keys().then(k=>{const e=$('#appver');if(e)e.textContent='גרסה: '+(k.sort().pop()||'—')}).catch(()=>{})}
   if(keep!==null&&$('#newstore'))$('#newstore').value=keep;
   if(S.cat&&sheetOpen){const sh=$('#sheetroot .sheet');if(sh){const t=sh.scrollTop;sh.innerHTML=catSheetHTML();sh.scrollTop=t}}
   if(S.sug&&sheetOpen){const sh=$('#sheetroot .sheet');if(sh){const t=sh.scrollTop;sh.innerHTML=sugSheetHTML();sh.scrollTop=t}}
@@ -587,6 +643,9 @@ document.addEventListener('click',e=>{
     case 'dlgok':{const f=S.confirmFn; S.confirmFn=null; dlgClose(); if(f) f(); break}
     case 'dlgclose': if(!el.classList.contains('scrim')||e.target===el){S.confirmFn=null;S.addCat=null;S.catForm=null;dlgClose()} break;
     case 'addcat': addDlg(el.dataset.cat); break;
+    case 'pushon': pushEnable(); break;
+    case 'pushoff': pushDisable(); break;
+    case 'pushtest': pushTest(); break;
     case 'newok': dlgClose(); saveKnown(); break;
     case 'pickprod': {const it=S.items[id]; if(it) pickDlg(norm(it.name).split(' ')[0],row=>{ bindProduct(id,row); const l=$('#prodline'); if(l) l.textContent='מוצר נבחר: '+cleanName(row.name); const c=$('#clearprod'); if(c) c.hidden=false; toast('המוצר נבחר, המחירים עודכנו'); }); break}
     case 'clearprod': {const it=S.items[id]; if(it){ const d=itemDoc(it,{}); delete d.bc; delete d.bn; write('items/'+id,d); const l=$('#prodline'); if(l) l.textContent='התאמה אוטומטית לפי שם'; const c=$('#clearprod'); if(c) c.hidden=true; toast('חזרנו להתאמה לפי שם')} break}

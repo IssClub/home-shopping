@@ -133,6 +133,7 @@ function makeCloudDB(sb, opt){
   }
 
   return {
+    client: sb,
     searchCatalog,
     doc: p => { const [col, id] = split(p); return {
       set: d => write(col, id, d),
